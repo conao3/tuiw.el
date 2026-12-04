@@ -68,7 +68,39 @@ Return (RESULT . ARGS) where ARGS are the arguments tuiw received."
 (cort-deftest tuiw/send
   '((:equal
      (cdr (tuiw-tests--run "" 0 (lambda () (tuiw--send "2a638ef5" "echo hi" t))))
-     '("session" "send-keys" "--session-id" "2a638ef5" "--keys" "echo hi" "--no-newline"))))
+     '("session" "send-keys" "--session-id" "2a638ef5" "--keys" "echo hi" "--no-newline"))
+    (:equal
+     (cdr (tuiw-tests--run "" 0 (lambda () (tuiw--send "2a638ef5" "--example" t))))
+     '("session" "send-keys" "--session-id" "2a638ef5" "--keys=--example" "--no-newline"))
+    (:equal
+     (cdr (tuiw-tests--run "" 0 (lambda () (tuiw--send-text "2a638ef5" "Down"))))
+     '("session" "send-keys" "--session-id" "2a638ef5" "--text" "Down"))))
+
+(defun tuiw-tests--send-text-fallback (status)
+  "Return calls made when attempting literal send with error STATUS."
+  (let ((tuiw-executable "fake-tuiw")
+        calls)
+    (cl-letf (((symbol-function 'tuiw--call-process)
+               (lambda (program &rest args)
+                 (push (cons program args) calls)
+                 (if (equal program tuiw-executable)
+                     (cons status "error: unexpected argument '--text' found")
+                   (cons 0 "")))))
+      (condition-case err
+          (tuiw--send-text "2a638ef5" "--日本語;")
+        (error (push (car err) calls))))
+    (nreverse calls)))
+
+(cort-deftest tuiw/send-text-fallback
+  '((:equal
+     (tuiw-tests--send-text-fallback 252)
+     '(("fake-tuiw" "session" "send-keys" "--session-id" "2a638ef5" "--text" "--日本語;")
+       ("tmux" "send-keys" "-t" "=tuiw-2a638ef5:" "-l" "--" "--日本語\\;")
+       ("tmux" "send-keys" "-t" "=tuiw-2a638ef5:" "Enter")))
+    (:equal
+     (tuiw-tests--send-text-fallback 254)
+     '(("fake-tuiw" "session" "send-keys" "--session-id" "2a638ef5" "--text" "--日本語;")
+       error))))
 
 (cort-deftest tuiw/view
   '((:equal
@@ -133,8 +165,8 @@ Return (RESULT . ARGS) where ARGS are the arguments tuiw received."
                      (lambda (_id _no-color)
                        (cl-incf fetches)
                        "画面\n----\nThis belongs to the screen.\n"))
-                    ((symbol-function 'tuiw--send)
-                     (lambda (id keys &optional _no-newline)
+                    ((symbol-function 'tuiw--send-text)
+                     (lambda (id keys)
                        (setq sent (list id keys)))))
             (tuiw-send-with-temp-buffer "compose-test")
             (let* ((draft (current-buffer))

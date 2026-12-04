@@ -40,7 +40,10 @@ tuiw.el calls the [[https://github.com/conao3/rust-tuiw][tuiw]] CLI that takes t
 - =M-x tuiw-view=, =M-x tuiw-send=, =M-x tuiw-send-with-temp-buffer=, =M-x tuiw-close=, =M-x tuiw-attach= :: Operate on a session chosen with completion.
 
 In a screen buffer, press =g= to fetch the current screen. Long lines stay on one row. Use =C-x >= and =C-x <= to scroll horizontally.
-In a draft buffer, press =C-c C-c= to send the text below the separator or =C-c C-k= to discard it. Opening the draft again resumes your text.
+In a draft buffer, press =C-c C-c= to send the text below the separator
+literally, followed by Enter, or =C-c C-k= to discard it. For key names
+such as =Down=, use =s= from the session list. Opening the draft again
+resumes your text.
 Install vterm to use =tuiw-attach=.
 
 A failing tuiw call (non-zero exit, e.g. 254 for a missing session) signals an error with the tuiw message.

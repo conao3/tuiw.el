@@ -70,12 +70,20 @@ Only text below this line will be sent to the session."
 (defun tuiw--call (&rest args)
   "Call tuiw with ARGS and return output as string.
 Signal an error when tuiw exits with a non-zero status."
+  (tuiw--check-output (apply #'tuiw--call-process tuiw-executable args)
+                      "Tuiw" args))
+
+(defun tuiw--call-process (program &rest args)
+  "Call PROGRAM with ARGS and return its status and output as a cons."
   (with-temp-buffer
-    (let ((status (apply #'call-process tuiw-executable nil t nil args)))
-      (unless (eq status 0)
-        (error "Tuiw %s failed (%s): %s"
-               (string-join args " ") status (string-trim (buffer-string))))
-      (buffer-string))))
+    (cons (apply #'call-process program nil t nil args) (buffer-string))))
+
+(defun tuiw--check-output (result name args)
+  "Return the output in RESULT, or report failure of NAME with ARGS."
+  (unless (eq (car result) 0)
+    (error "%s %s failed (%s): %s"
+           name (string-join args " ") (car result) (string-trim (cdr result))))
+  (cdr result))
 
 (defun tuiw--call-json (&rest args)
   "Call tuiw with ARGS and return its JSON output as an alist.
@@ -97,8 +105,33 @@ Return session ID."
 (defun tuiw--send (session-id keys &optional no-newline)
   "Send KEYS to SESSION-ID.
 If NO-NEWLINE is non-nil, do not append newline."
-  (tuiw--call "session" "send-keys" "--session-id" session-id "--keys" keys
-              (if no-newline "--no-newline" "--newline")))
+  (let ((newline-flag (if no-newline "--no-newline" "--newline")))
+    (if (string-prefix-p "-" keys)
+        (tuiw--call "session" "send-keys" "--session-id" session-id
+                    (concat "--keys=" keys) newline-flag)
+      (tuiw--call "session" "send-keys" "--session-id" session-id
+                  "--keys" keys newline-flag))))
+
+(defun tuiw--send-text (session-id text)
+  "Send TEXT literally to SESSION-ID, followed by Enter."
+  (let* ((args (list "session" "send-keys" "--session-id" session-id "--text" text))
+         (result (apply #'tuiw--call-process tuiw-executable args)))
+    (if (and (eq (car result) 252)
+             (string-prefix-p "error: unexpected argument '--text' found" (cdr result)))
+        (tuiw--send-text-with-tmux session-id text)
+      (tuiw--check-output result "Tuiw" args))))
+
+(defun tuiw--send-text-with-tmux (session-id text)
+  "Send TEXT and Enter to SESSION-ID for older tuiw releases."
+  (let* ((target (concat "=tuiw-" session-id ":"))
+         ;; tmux treats a trailing semicolon as a command separator.
+         (input (if (string-suffix-p ";" text)
+                    (concat (substring text 0 -1) "\\;")
+                  text))
+         (literal (list "send-keys" "-t" target "-l" "--" input))
+         (enter (list "send-keys" "-t" target "Enter")))
+    (tuiw--check-output (apply #'tuiw--call-process "tmux" literal) "tmux" literal)
+    (tuiw--check-output (apply #'tuiw--call-process "tmux" enter) "tmux" enter)))
 
 (defun tuiw--list ()
   "List all tuiw sessions.
@@ -244,7 +277,7 @@ Use \\[revert-buffer] to fetch the current screen."
                     (or tuiw-send-with-temp-buffer--input-start (point-min))
                     (point-max))))
         (session-id tuiw-send-with-temp-buffer--session-id))
-    (tuiw--send session-id content)
+    (tuiw--send-text session-id content)
     (message "Sent to %s" session-id)
     (quit-window t)))
 
