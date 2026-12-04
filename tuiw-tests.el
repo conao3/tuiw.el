@@ -84,7 +84,7 @@ Return (RESULT . ARGS) where ARGS are the arguments tuiw received."
                (lambda (program &rest args)
                  (push (cons program args) calls)
                  (if (equal program tuiw-executable)
-                     (cons status "error: unexpected argument '--text' found")
+                     (cons status "[debug] argv: [...]\nerror: unexpected argument '--text' found\n")
                    (cons 0 "")))))
       (condition-case err
           (tuiw--send-text "2a638ef5" "--日本語;")

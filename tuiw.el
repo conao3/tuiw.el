@@ -117,7 +117,7 @@ If NO-NEWLINE is non-nil, do not append newline."
   (let* ((args (list "session" "send-keys" "--session-id" session-id "--text" text))
          (result (apply #'tuiw--call-process tuiw-executable args)))
     (if (and (eq (car result) 252)
-             (string-prefix-p "error: unexpected argument '--text' found" (cdr result)))
+             (string-match-p "^error: unexpected argument '--text' found$" (cdr result)))
         (tuiw--send-text-with-tmux session-id text)
       (tuiw--check-output result "Tuiw" args))))
 
