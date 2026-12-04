@@ -25,6 +25,7 @@
 
 ;;; Code:
 
+(require 'cl-lib)
 (require 'cort)
 (require 'tuiw)
 
@@ -82,6 +83,76 @@ Return (RESULT . ARGS) where ARGS are the arguments tuiw received."
      '((:error "Tuiw session delete-session --session-id 2a638ef5 failed (254): session not found: 2a638ef5")
       "session" "delete-session" "--session-id" "2a638ef5"))))
 
+(defun tuiw-tests--refresh-screen ()
+  "Return observed buffer states when refreshing a session screen."
+  (let ((screen "\e[32m日本語\n1234567890\n")
+        unavailable)
+    (save-window-excursion
+      (unwind-protect
+          (cl-letf (((symbol-function 'tuiw--view)
+                     (lambda (_id _no-color)
+                       (if unavailable (error "Session not found") screen))))
+            (with-current-buffer (window-buffer (tuiw-view "refresh-test"))
+              (let ((initial (list truncate-lines buffer-read-only
+                                   (buffer-string)
+                                   (not (null (get-text-property
+                                               (point-min) 'font-lock-face))))))
+                (forward-line 1)
+                (forward-char 2)
+                (setq screen "漢字\n0987654321\n")
+                (call-interactively (key-binding (kbd "g")))
+                (let ((refreshed (list (buffer-string)
+                                       (line-number-at-pos)
+                                       (current-column)
+                                       (get-text-property (point-min) 'font-lock-face))))
+                  (setq unavailable t)
+                  (condition-case err
+                      (tuiw-view "refresh-test")
+                    (error (list initial refreshed
+                                 (error-message-string err)
+                                 (buffer-string))))))))
+        (when-let* ((buffer (get-buffer "*tuiw:refresh-test*")))
+          (kill-buffer buffer))))))
+
+(cort-deftest tuiw/refresh-screen
+  '((:equal
+     (tuiw-tests--refresh-screen)
+     '((t t "日本語\n1234567890\n" t)
+       ("漢字\n0987654321\n" 2 2 nil)
+       "Session not found"
+       "漢字\n0987654321\n"))))
+
+(defun tuiw-tests--compose ()
+  "Return observed draft and sent text after resuming composition."
+  (let ((tuiw-send-separator "----")
+        (fetches 0)
+        sent)
+    (save-window-excursion
+      (unwind-protect
+          (cl-letf (((symbol-function 'tuiw--view)
+                     (lambda (_id _no-color)
+                       (cl-incf fetches)
+                       "画面\n----\nThis belongs to the screen.\n"))
+                    ((symbol-function 'tuiw--send)
+                     (lambda (id keys &optional _no-newline)
+                       (setq sent (list id keys)))))
+            (tuiw-send-with-temp-buffer "compose-test")
+            (let* ((draft (current-buffer))
+                   (protected-newline
+                    (condition-case nil (progn (delete-char -1) nil)
+                      (text-read-only t))))
+              (insert "日本語\n----\nnext line")
+              (tuiw-send-with-temp-buffer "compose-test")
+              (let ((resumed (eq (current-buffer) draft)))
+                (call-interactively (key-binding (kbd "C-c C-c")))
+                (list protected-newline resumed fetches sent (buffer-live-p draft)))))
+        (when-let* ((buffer (get-buffer "*tuiw--send:compose-test*")))
+          (kill-buffer buffer))))))
+
+(cort-deftest tuiw/compose
+  '((:equal
+     (tuiw-tests--compose)
+     '(t t 1 ("compose-test" "日本語\n----\nnext line") nil))))
 
 ;; (provide 'tuiw-tests)
 

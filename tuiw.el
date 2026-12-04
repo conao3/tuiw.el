@@ -23,13 +23,16 @@
 
 ;;; Commentary:
 
-;; tuiw integration.
+;; Use `M-x tuiw-list' to view and control sessions created by the tuiw
+;; command-line tool.  Use `M-x tuiw-create' to start a session.
 
 
 ;;; Code:
 
+(require 'ansi-color)
 (require 'json)
 (require 'subr-x)
+(require 'tabulated-list)
 
 
 ;;; Customization
@@ -114,7 +117,7 @@ Return list of (session-id command cwd)."
   "Read a session ID with PROMPT using completion with annotations."
   (let* ((sessions (tuiw--list))
          (annotate (lambda (id)
-                     (when-let ((entry (assoc id sessions)))
+                     (when-let* ((entry (assoc id sessions)))
                        (format "  %s [%s]" (nth 1 entry) (nth 2 entry)))))
          (table (lambda (string pred action)
                   (if (eq action 'metadata)
@@ -133,11 +136,17 @@ If NO-COLOR is non-nil, strip ANSI color codes."
   "Close SESSION-ID."
   (tuiw--call "session" "delete-session" "--session-id" session-id))
 
+(defun tuiw--screen (session-id)
+  "Return a displayable snapshot of SESSION-ID's screen."
+  (let ((screen (tuiw--view session-id (not tuiw-view-ansi-color)))
+        (ansi-color-context nil))
+    (if tuiw-view-ansi-color (ansi-color-apply screen) screen)))
+
 
 
 ;;; Interactive Commands
 
-(declare-function ansi-color-apply-on-region "ansi-color")
+(defvar-local tuiw-view--session-id nil)
 
 ;;;###autoload
 (defun tuiw-create (command &optional cwd)
@@ -153,19 +162,40 @@ With prefix argument, prompt for working directory CWD."
 
 ;;;###autoload
 (defun tuiw-view (session-id)
-  "Show output of SESSION-ID in a buffer."
+  "Show output of SESSION-ID in a buffer.
+Use \\[revert-buffer] in that buffer to fetch a fresh screen."
   (interactive (list (tuiw--read-session "Session: ")))
-  (let ((buf (get-buffer-create (format "*tuiw:%s*" session-id))))
+  (let ((screen (tuiw--screen session-id))
+        (buf (get-buffer-create (format "*tuiw:%s*" session-id))))
     (with-current-buffer buf
-      (let ((inhibit-read-only t))
-        (erase-buffer)
-        (insert (tuiw--view session-id (not tuiw-view-ansi-color)))
-        (when tuiw-view-ansi-color
-          (require 'ansi-color)
-          (ansi-color-apply-on-region (point-min) (point-max)))
-        (goto-char (point-min)))
-      (special-mode))
+      (unless (derived-mode-p 'tuiw-view-mode)
+        (tuiw-view-mode))
+      (setq tuiw-view--session-id session-id)
+      (tuiw-view--replace-screen screen))
     (display-buffer buf)))
+
+(define-derived-mode tuiw-view-mode special-mode "Tuiw-View"
+  "Major mode for viewing a tuiw session screen.
+Use \\[revert-buffer] to fetch the current screen."
+  (setq-local truncate-lines t)
+  (setq-local revert-buffer-function #'tuiw-view--revert))
+
+(defun tuiw-view--replace-screen (screen)
+  "Replace the current buffer's contents with SCREEN."
+  (let ((inhibit-read-only t))
+    (erase-buffer)
+    (insert screen)
+    (goto-char (point-min))
+    (set-buffer-modified-p nil)))
+
+(defun tuiw-view--revert (_ignore-auto _noconfirm)
+  "Fetch the screen for the current buffer's session."
+  (let ((screen (tuiw--screen tuiw-view--session-id))
+        (line (line-number-at-pos))
+        (column (current-column)))
+    (tuiw-view--replace-screen screen)
+    (forward-line (1- line))
+    (move-to-column column)))
 
 ;;;###autoload
 (defun tuiw-send (session-id keys)
@@ -187,6 +217,7 @@ With prefix argument, prompt for working directory CWD."
 ;;; Send Buffer Mode
 
 (defvar-local tuiw-send-with-temp-buffer--session-id nil)
+(defvar-local tuiw-send-with-temp-buffer--input-start nil)
 
 (defvar tuiw-send-with-temp-buffer-mode-map
   (let ((map (make-sparse-keymap)))
@@ -201,18 +232,17 @@ With prefix argument, prompt for working directory CWD."
 \\[tuiw-send-with-temp-buffer-commit] to send, \\[tuiw-send-with-temp-buffer-cancel] to cancel."
   (setq-local header-line-format
               (substitute-command-keys
-               "Compose text to send. \\[tuiw-send-with-temp-buffer-commit] to send, \\[tuiw-send-with-temp-buffer-cancel] to cancel")))
+               "Compose text to send. \\[tuiw-send-with-temp-buffer-commit] to send, \\[tuiw-send-with-temp-buffer-cancel] to cancel"))
+  (setq-local truncate-lines t))
 
 (defun tuiw-send-with-temp-buffer-commit ()
   "Send buffer contents to the tuiw session."
   (interactive)
-  (let ((content (save-excursion
-                   (goto-char (point-min))
-                   (if (re-search-forward (concat "^" (regexp-quote tuiw-send-separator) "$") nil t)
-                       (progn
-                         (forward-line 1)
-                         (buffer-substring-no-properties (point) (point-max)))
-                     (buffer-string))))
+  (let ((content (save-restriction
+                   (widen)
+                   (buffer-substring-no-properties
+                    (or tuiw-send-with-temp-buffer--input-start (point-min))
+                    (point-max))))
         (session-id tuiw-send-with-temp-buffer--session-id))
     (tuiw--send session-id content)
     (message "Sent to %s" session-id)
@@ -225,24 +255,24 @@ With prefix argument, prompt for working directory CWD."
 
 ;;;###autoload
 (defun tuiw-send-with-temp-buffer (session-id)
-  "Open a buffer to compose text to send to SESSION-ID."
+  "Open a buffer to compose text to send to SESSION-ID.
+Resume an existing draft for the same session."
   (interactive (list (tuiw--read-session "Session: ")))
-  (let ((buf (get-buffer-create (format "*tuiw--send:%s*" session-id)))
-        (view (tuiw--view session-id (not tuiw-view-ansi-color))))
-    (with-current-buffer buf
-      (tuiw-send-with-temp-buffer-mode)
-      (setq tuiw-send-with-temp-buffer--session-id session-id)
-      (erase-buffer)
-      (let ((inhibit-read-only t))
-        (insert view)
-        (when tuiw-view-ansi-color
-          (require 'ansi-color)
-          (ansi-color-apply-on-region (point-min) (point-max)))
-        (goto-char (point-max))
-        (insert "\n" tuiw-send-separator "\n")
-        (add-text-properties (point-min) (1- (point))
-                             '(read-only t front-sticky (read-only) rear-nonsticky (read-only))))
-      (set-buffer-modified-p nil))
+  (let* ((name (format "*tuiw--send:%s*" session-id))
+         (buf (get-buffer name)))
+    (unless buf
+      (let ((screen (tuiw--screen session-id)))
+        (setq buf (get-buffer-create name))
+        (with-current-buffer buf
+          (tuiw-send-with-temp-buffer-mode)
+          (insert screen "\n" tuiw-send-separator "\n")
+          (setq tuiw-send-with-temp-buffer--session-id session-id
+                tuiw-send-with-temp-buffer--input-start (point))
+          (add-text-properties (point-min) (point)
+                               '(read-only t front-sticky (read-only)
+                                 rear-nonsticky (read-only)))
+          (setq buffer-undo-list nil)
+          (set-buffer-modified-p nil))))
     (pop-to-buffer buf)))
 
 
@@ -286,33 +316,33 @@ With prefix argument, prompt for working directory CWD."
 (defun tuiw-list-show ()
   "Show output of session at point."
   (interactive)
-  (when-let ((id (tuiw-list--get-id)))
+  (when-let* ((id (tuiw-list--get-id)))
     (tuiw-view id)))
 
 (defun tuiw-list-send (keys)
   "Send KEYS to session at point."
   (interactive "sKeys: ")
-  (when-let ((id (tuiw-list--get-id)))
+  (when-let* ((id (tuiw-list--get-id)))
     (tuiw--send id keys)
     (message "Sent keys to %s" id)))
 
 (defun tuiw-list-send-with-temp-buffer ()
   "Open a buffer to compose text to send to session at point."
   (interactive)
-  (when-let ((id (tuiw-list--get-id)))
+  (when-let* ((id (tuiw-list--get-id)))
     (tuiw-send-with-temp-buffer id)))
 
 (defun tuiw-list-close ()
   "Close session at point."
   (interactive)
-  (when-let ((id (tuiw-list--get-id)))
+  (when-let* ((id (tuiw-list--get-id)))
     (tuiw--close id)
     (tuiw-list-refresh)))
 
 (defun tuiw-list-attach ()
   "Attach to session at point using vterm."
   (interactive)
-  (when-let ((id (tuiw-list--get-id)))
+  (when-let* ((id (tuiw-list--get-id)))
     (tuiw-attach id)))
 
 ;;;###autoload
@@ -335,8 +365,12 @@ With prefix argument, prompt for working directory CWD."
 
 (defun tuiw-attach--vterm (session-id)
   "Attach to tuiw SESSION-ID using vterm."
+  (unless (require 'vterm nil t)
+    (user-error "Install vterm to attach to tuiw sessions"))
   (vterm (format "*tuiw-vterm:%s*" session-id))
-  (vterm-send-string (format "exec tmux attach -t tuiw-%s" session-id))
+  (vterm-send-string
+   (format "exec tmux attach -t %s"
+           (shell-quote-argument (concat "=tuiw-" session-id))))
   (vterm-send-return))
 
 ;;;###autoload
