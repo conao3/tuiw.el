@@ -57,6 +57,11 @@
   :type 'boolean
   :group 'tuiw)
 
+(defcustom tuiw-view-auto-refresh-interval 2
+  "Seconds between automatic updates in a visible session screen."
+  :type 'number
+  :group 'tuiw)
+
 (defcustom tuiw-send-separator ";; --- >8 ---"
   "Separator line for `tuiw-send-with-temp-buffer'.
 Only text below this line will be sent to the session."
@@ -67,59 +72,137 @@ Only text below this line will be sent to the session."
 
 ;;; Core Functions
 
-(defun tuiw--call (&rest args)
-  "Call tuiw with ARGS and return output as string.
-Signal an error when tuiw exits with a non-zero status."
-  (tuiw--check-output (apply #'tuiw--call-process tuiw-executable args)
-                      "Tuiw" args))
+(define-error 'tuiw-error "Tuiw error")
+(define-error 'tuiw-json-error "Invalid tuiw JSON response" 'tuiw-error)
 
 (defun tuiw--call-process (program &rest args)
-  "Call PROGRAM with ARGS and return its status and output as a cons."
-  (with-temp-buffer
-    (cons (apply #'call-process program nil t nil args) (buffer-string))))
+  "Call PROGRAM with ARGS and return (STATUS STDOUT STDERR)."
+  (let ((stderr-file (make-temp-file "tuiw-stderr-"))
+        (coding-system-for-read 'utf-8-unix)
+        (coding-system-for-write 'utf-8-unix))
+    (unwind-protect
+        (with-temp-buffer
+          (let* ((status (apply #'call-process program nil
+                                (list (current-buffer) stderr-file) nil args))
+                 (stdout (buffer-string))
+                 (stderr (with-temp-buffer
+                           (insert-file-contents stderr-file)
+                           (buffer-string))))
+            (list status stdout stderr)))
+      (delete-file stderr-file))))
 
-(defun tuiw--check-output (result name args)
-  "Return the output in RESULT, or report failure of NAME with ARGS."
+(defun tuiw--check-output (result operation)
+  "Return stdout from RESULT, or report failure of OPERATION."
   (unless (eq (car result) 0)
-    (error "%s %s failed (%s): %s"
-           name (string-join args " ") (car result) (string-trim (cdr result))))
-  (cdr result))
+    (let ((stderr (string-trim (nth 2 result)))
+          (stdout (string-trim (nth 1 result))))
+      (signal 'tuiw-error
+              (list (format "%s failed (%s): %s"
+                            operation (car result)
+                            (cond
+                             ((not (string-empty-p stderr)) stderr)
+                             ((not (string-empty-p stdout)) stdout)
+                             (t "no diagnostic output")))))))
+  (nth 1 result))
+
+(defun tuiw--operation (args)
+  "Name the CLI operation in ARGS without including input values."
+  (format "Tuiw %s %s" (car args) (cadr args)))
+
+(defun tuiw--call (&rest args)
+  "Call tuiw with ARGS, returning stdout or signaling `tuiw-error'."
+  (tuiw--check-output (apply #'tuiw--call-process tuiw-executable args)
+                      (tuiw--operation args)))
 
 (defun tuiw--call-json (&rest args)
-  "Call tuiw with ARGS and return its JSON output as an alist.
-Keys are the PascalCase output keys of tuiw as strings."
-  (let ((json-object-type 'alist)
-        (json-array-type 'list)
-        (json-key-type 'string))
-    (json-read-from-string (apply #'tuiw--call args))))
+  "Call tuiw with ARGS and return one JSON object with string keys.
+Decode arrays as vectors so they can be distinguished from objects."
+  (let ((output (apply #'tuiw--call args))
+        (json-object-type 'alist)
+        (json-array-type 'vector)
+        (json-key-type 'string)
+        (json-null :null)
+        (json-false :false))
+    (with-temp-buffer
+      (insert output)
+      (goto-char (point-min))
+      (condition-case nil
+          (progn
+            (skip-chars-forward " \t\r\n")
+            (unless (eq (char-after) ?{)
+              (error "Expected a JSON object"))
+            (let ((value (json-read)))
+              (skip-chars-forward " \t\r\n")
+              (unless (eobp)
+                (error "Unexpected text after JSON object"))
+              value))
+        (error
+         (signal 'tuiw-json-error
+                 (list (format "%s did not return a single JSON object"
+                               (tuiw--operation args)))))))))
+
+(defun tuiw--json-field (object key predicate &optional nullable)
+  "Read KEY from JSON OBJECT and validate it using PREDICATE.
+If NULLABLE, return nil for an absent or null value."
+  (unless (listp object)
+    (signal 'tuiw-json-error (list "Expected a session object")))
+  (let ((value (cdr (assoc key object))))
+    (cond
+     ((and nullable (memq value '(nil :null))) nil)
+     ((funcall predicate value) value)
+     (t (signal 'tuiw-json-error (list (format "Invalid or missing %s field" key)))))))
+
+(defun tuiw--nonempty-string-p (value)
+  "Return non-nil if VALUE is a nonempty string."
+  (and (stringp value) (not (string-empty-p value))))
 
 (defun tuiw--create (command &optional cwd)
   "Create a new tuiw session running COMMAND.
 Optional CWD specifies the working directory.
-Return session ID."
-  (cdr (assoc "SessionId"
-              (apply #'tuiw--call-json
-                     "session" "create-session" "--command" command
-                     (when cwd (list "--cwd" cwd))))))
+Return the session ID."
+  (tuiw--json-field
+   (apply #'tuiw--call-json "session" "create-session"
+          (append (tuiw--value-args "--command" command)
+                  (when cwd (tuiw--value-args "--cwd" cwd))))
+   "SessionId" #'tuiw--nonempty-string-p))
+
+(defun tuiw--value-args (option value)
+  "Return CLI arguments passing VALUE to OPTION.
+Use the equals form when VALUE might otherwise be read as an option."
+  (if (string-prefix-p "-" value)
+      (list (concat option "=" value))
+    (list option value)))
 
 (defun tuiw--send (session-id keys &optional no-newline)
   "Send KEYS to SESSION-ID.
 If NO-NEWLINE is non-nil, do not append newline."
-  (let ((newline-flag (if no-newline "--no-newline" "--newline")))
-    (if (string-prefix-p "-" keys)
-        (tuiw--call "session" "send-keys" "--session-id" session-id
-                    (concat "--keys=" keys) newline-flag)
-      (tuiw--call "session" "send-keys" "--session-id" session-id
-                  "--keys" keys newline-flag))))
+  (apply #'tuiw--call "session" "send-keys" "--session-id" session-id
+         (append (tuiw--value-args "--keys" keys)
+                 (list (if no-newline "--no-newline" "--newline")))))
+
+(defun tuiw--unknown-text-option-p (result option)
+  "Return non-nil if RESULT reports the legacy CLI rejecting OPTION."
+  (let ((stderr (nth 2 result))
+        (case-fold-search nil))
+    (and (eq (car result) 252)
+         (string-match-p
+          (concat "^error: unexpected argument '"
+                  (regexp-opt
+                   (if (string-match-p "[\r\n]" option)
+                       '("--text")
+                     (list "--text" option)))
+                  "' found\r?$")
+          (if (string-empty-p (string-trim stderr)) (nth 1 result) stderr)))))
 
 (defun tuiw--send-text (session-id text)
   "Send TEXT literally to SESSION-ID, followed by Enter."
-  (let* ((args (list "session" "send-keys" "--session-id" session-id "--text" text))
+  (let* ((text-args (tuiw--value-args "--text" text))
+         (args (append (list "session" "send-keys" "--session-id" session-id)
+                       text-args))
          (result (apply #'tuiw--call-process tuiw-executable args)))
-    (if (and (eq (car result) 252)
-             (string-match-p "^error: unexpected argument '--text' found$" (cdr result)))
+    (if (tuiw--unknown-text-option-p result (car text-args))
         (tuiw--send-text-with-tmux session-id text)
-      (tuiw--check-output result "Tuiw" args))))
+      (tuiw--check-output result (tuiw--operation args)))))
 
 (defun tuiw--send-text-with-tmux (session-id text)
   "Send TEXT and Enter to SESSION-ID for older tuiw releases."
@@ -127,47 +210,74 @@ If NO-NEWLINE is non-nil, do not append newline."
          ;; tmux treats a trailing semicolon as a command separator.
          (input (if (string-suffix-p ";" text)
                     (concat (substring text 0 -1) "\\;")
-                  text))
-         (literal (list "send-keys" "-t" target "-l" "--" input))
-         (enter (list "send-keys" "-t" target "Enter")))
-    (tuiw--check-output (apply #'tuiw--call-process "tmux" literal) "tmux" literal)
-    (tuiw--check-output (apply #'tuiw--call-process "tmux" enter) "tmux" enter)))
+                  text)))
+    (unless (string-empty-p input)
+      (tuiw--check-output
+       (tuiw--call-process "tmux" "send-keys" "-t" target "-l" "--" input)
+       "tmux send-keys"))
+    (tuiw--check-output
+     (tuiw--call-process "tmux" "send-keys" "-t" target "Enter")
+     "tmux send-keys (Enter)")))
 
 (defun tuiw--list ()
-  "List all tuiw sessions.
-Return list of (session-id command cwd)."
+  "Return tuiw sessions as a list of (SESSION-ID COMMAND CWD)."
   (mapcar (lambda (session)
-            (list (cdr (assoc "SessionId" session))
-                  (cdr (assoc "Command" session))
-                  (cdr (assoc "Cwd" session))))
-          (cdr (assoc "Sessions" (tuiw--call-json "session" "list-sessions")))))
-
-(defun tuiw--list-session-ids ()
-  "List all tuiw session IDs."
-  (mapcar #'car (tuiw--list)))
+            (list (tuiw--json-field session "SessionId" #'tuiw--nonempty-string-p)
+                  (tuiw--json-field session "Command" #'stringp t)
+                  (tuiw--json-field session "Cwd" #'stringp t)))
+          (tuiw--json-field (tuiw--call-json "session" "list-sessions")
+                            "Sessions" #'vectorp)))
 
 (defun tuiw--read-session (prompt)
   "Read a session ID with PROMPT using completion with annotations."
   (let* ((sessions (tuiw--list))
+         (ids (mapcar #'car sessions))
          (annotate (lambda (id)
                      (when-let* ((entry (assoc id sessions)))
-                       (format "  %s [%s]" (nth 1 entry) (nth 2 entry)))))
+                       (format "  %s [%s]" (or (nth 1 entry) "") (or (nth 2 entry) "")))))
          (table (lambda (string pred action)
                   (if (eq action 'metadata)
-                      `(metadata (annotation-function . ,annotate))
-                    (complete-with-action action (mapcar #'car sessions) string pred)))))
-    (completing-read prompt table nil t)))
+                      (list 'metadata (cons 'annotation-function annotate))
+                    (complete-with-action action ids string pred)))))
+    (unless ids
+      (user-error "No tuiw sessions are available"))
+    (let ((id (completing-read prompt table nil t)))
+      (unless (member id ids)
+        (user-error "No tuiw session selected"))
+      id)))
 
 (defun tuiw--view (session-id &optional no-color)
   "View output of SESSION-ID.
-If NO-COLOR is non-nil, strip ANSI color codes."
-  (cdr (assoc "Screen"
-              (tuiw--call-json "session" "get-screen" "--session-id" session-id
-                               (if no-color "--no-color" "--color")))))
+If NO-COLOR is non-nil, request a screen without ANSI color codes."
+  (tuiw--json-field
+   (tuiw--call-json "session" "get-screen" "--session-id" session-id
+                    (if no-color "--no-color" "--color"))
+   "Screen" #'stringp))
 
 (defun tuiw--close (session-id)
-  "Close SESSION-ID."
-  (tuiw--call "session" "delete-session" "--session-id" session-id))
+  "Close SESSION-ID and stop automatic refresh for its view."
+  (tuiw--call "session" "delete-session" "--session-id" session-id)
+  (when-let* ((buffer (tuiw--find-buffer 'tuiw-view-mode
+                                        'tuiw-view--session-id session-id)))
+    (with-current-buffer buffer
+      (tuiw-view--stop-auto-refresh))))
+
+(defun tuiw--find-buffer (mode &optional id-variable session-id)
+  "Find a buffer in MODE with ID-VARIABLE set to SESSION-ID.
+If ID-VARIABLE is nil, only match MODE."
+  (catch 'found
+    (dolist (buffer (buffer-list))
+      (when (and (eq (buffer-local-value 'major-mode buffer) mode)
+                 (or (not id-variable)
+                     (equal (buffer-local-value id-variable buffer) session-id)))
+        (throw 'found buffer)))))
+
+(defun tuiw--copy-session-id (session-id)
+  "Copy SESSION-ID to the kill ring."
+  (unless session-id
+    (user-error "No tuiw session here"))
+  (kill-new session-id)
+  (message "Copied tuiw session ID: %s" session-id))
 
 (defun tuiw--screen (session-id)
   "Return a displayable snapshot of SESSION-ID's screen."
@@ -180,6 +290,7 @@ If NO-COLOR is non-nil, strip ANSI color codes."
 ;;; Interactive Commands
 
 (defvar-local tuiw-view--session-id nil)
+(defvar-local tuiw-view--refresh-timer nil)
 
 ;;;###autoload
 (defun tuiw-create (command &optional cwd)
@@ -198,37 +309,92 @@ With prefix argument, prompt for working directory CWD."
   "Show output of SESSION-ID in a buffer.
 Use \\[revert-buffer] in that buffer to fetch a fresh screen."
   (interactive (list (tuiw--read-session "Session: ")))
-  (let ((screen (tuiw--screen session-id))
-        (buf (get-buffer-create (format "*tuiw:%s*" session-id))))
-    (with-current-buffer buf
-      (unless (derived-mode-p 'tuiw-view-mode)
-        (tuiw-view-mode))
-      (setq tuiw-view--session-id session-id)
+  (let* ((screen (tuiw--screen session-id))
+         (existing (tuiw--find-buffer 'tuiw-view-mode
+                                      'tuiw-view--session-id session-id))
+         (buffer (or existing (generate-new-buffer (format "*tuiw:%s*" session-id)))))
+    (with-current-buffer buffer
+      (unless existing
+        (tuiw-view-mode)
+        (setq tuiw-view--session-id session-id))
       (tuiw-view--replace-screen screen))
-    (display-buffer buf)))
+    (display-buffer buffer)))
+
+(defvar tuiw-view-mode-map
+  (let ((map (make-sparse-keymap)))
+    (set-keymap-parent map special-mode-map)
+    (define-key map (kbd "a") #'tuiw-view-toggle-auto-refresh)
+    (define-key map (kbd "w") #'tuiw-view-copy-session-id)
+    map))
 
 (define-derived-mode tuiw-view-mode special-mode "Tuiw-View"
   "Major mode for viewing a tuiw session screen.
 Use \\[revert-buffer] to fetch the current screen."
   (setq-local truncate-lines t)
-  (setq-local revert-buffer-function #'tuiw-view--revert))
+  (setq-local revert-buffer-function #'tuiw-view--revert)
+  (add-hook 'kill-buffer-hook #'tuiw-view--stop-auto-refresh nil t)
+  (add-hook 'change-major-mode-hook #'tuiw-view--stop-auto-refresh nil t))
 
 (defun tuiw-view--replace-screen (screen)
-  "Replace the current buffer's contents with SCREEN."
-  (let ((inhibit-read-only t))
-    (erase-buffer)
-    (insert screen)
-    (goto-char (point-min))
-    (set-buffer-modified-p nil)))
+  "Replace the current buffer's contents with SCREEN, preserving point."
+  (save-restriction
+    (widen)
+    (unless (equal-including-properties (buffer-string) screen)
+      (let ((inhibit-read-only t)
+            (line (line-number-at-pos))
+            (column (current-column)))
+        (erase-buffer)
+        (insert screen)
+        (goto-char (point-min))
+        (forward-line (1- line))
+        (move-to-column column)
+        (set-buffer-modified-p nil)))))
 
 (defun tuiw-view--revert (_ignore-auto _noconfirm)
   "Fetch the screen for the current buffer's session."
-  (let ((screen (tuiw--screen tuiw-view--session-id))
-        (line (line-number-at-pos))
-        (column (current-column)))
-    (tuiw-view--replace-screen screen)
-    (forward-line (1- line))
-    (move-to-column column)))
+  (unless tuiw-view--session-id
+    (user-error "No tuiw session associated with this buffer"))
+  (tuiw-view--replace-screen (tuiw--screen tuiw-view--session-id)))
+
+(defun tuiw-view--stop-auto-refresh ()
+  "Cancel automatic refresh in the current buffer."
+  (when tuiw-view--refresh-timer
+    (cancel-timer tuiw-view--refresh-timer)
+    (setq tuiw-view--refresh-timer nil)))
+
+(defun tuiw-view--auto-refresh (buffer)
+  "Refresh BUFFER if visible, stopping automatic refresh on error."
+  (when (and (buffer-live-p buffer) (get-buffer-window buffer t))
+    (with-current-buffer buffer
+      (when tuiw-view--refresh-timer
+        (condition-case err
+            (tuiw-view--revert nil t)
+          (error
+           (tuiw-view--stop-auto-refresh)
+           (message "Tuiw automatic refresh stopped: %s" (error-message-string err))))))))
+
+(defun tuiw-view-toggle-auto-refresh ()
+  "Toggle automatic refresh for the current screen buffer."
+  (interactive)
+  (unless tuiw-view--session-id
+    (user-error "No tuiw session associated with this buffer"))
+  (if tuiw-view--refresh-timer
+      (progn
+        (tuiw-view--stop-auto-refresh)
+        (message "Tuiw automatic refresh off"))
+    (unless (and (numberp tuiw-view-auto-refresh-interval)
+                 (> tuiw-view-auto-refresh-interval 0))
+      (user-error "Tuiw refresh interval must be positive"))
+    (setq tuiw-view--refresh-timer
+          (run-with-timer tuiw-view-auto-refresh-interval
+                          tuiw-view-auto-refresh-interval
+                          #'tuiw-view--auto-refresh (current-buffer)))
+    (message "Tuiw automatic refresh on")))
+
+(defun tuiw-view-copy-session-id ()
+  "Copy the current view's session ID to the kill ring."
+  (interactive)
+  (tuiw--copy-session-id tuiw-view--session-id))
 
 ;;;###autoload
 (defun tuiw-send (session-id keys)
@@ -268,45 +434,55 @@ Use \\[revert-buffer] to fetch the current screen."
                "Compose text to send. \\[tuiw-send-with-temp-buffer-commit] to send, \\[tuiw-send-with-temp-buffer-cancel] to cancel"))
   (setq-local truncate-lines t))
 
+(defun tuiw-send-with-temp-buffer--finish ()
+  "Close the current draft buffer."
+  (let ((window (get-buffer-window (current-buffer))))
+    (if window
+        (quit-window t window)
+      (kill-buffer (current-buffer)))))
+
 (defun tuiw-send-with-temp-buffer-commit ()
-  "Send buffer contents to the tuiw session."
+  "Send the draft to its tuiw session, keeping it on failure."
   (interactive)
+  (unless (and tuiw-send-with-temp-buffer--session-id
+               tuiw-send-with-temp-buffer--input-start)
+    (user-error "No tuiw draft to send"))
   (let ((content (save-restriction
                    (widen)
                    (buffer-substring-no-properties
-                    (or tuiw-send-with-temp-buffer--input-start (point-min))
-                    (point-max))))
+                    tuiw-send-with-temp-buffer--input-start (point-max))))
         (session-id tuiw-send-with-temp-buffer--session-id))
     (tuiw--send-text session-id content)
     (message "Sent to %s" session-id)
-    (quit-window t)))
+    (tuiw-send-with-temp-buffer--finish)))
 
 (defun tuiw-send-with-temp-buffer-cancel ()
-  "Cancel sending and close the buffer."
+  "Cancel sending and close the draft."
   (interactive)
-  (quit-window t))
+  (tuiw-send-with-temp-buffer--finish))
 
 ;;;###autoload
 (defun tuiw-send-with-temp-buffer (session-id)
   "Open a buffer to compose text to send to SESSION-ID.
 Resume an existing draft for the same session."
   (interactive (list (tuiw--read-session "Session: ")))
-  (let* ((name (format "*tuiw--send:%s*" session-id))
-         (buf (get-buffer name)))
-    (unless buf
+  (let ((buffer
+         (tuiw--find-buffer 'tuiw-send-with-temp-buffer-mode
+                            'tuiw-send-with-temp-buffer--session-id session-id)))
+    (unless buffer
       (let ((screen (tuiw--screen session-id)))
-        (setq buf (get-buffer-create name))
-        (with-current-buffer buf
+        (setq buffer (generate-new-buffer (format "*tuiw--send:%s*" session-id)))
+        (with-current-buffer buffer
           (tuiw-send-with-temp-buffer-mode)
           (insert screen "\n" tuiw-send-separator "\n")
           (setq tuiw-send-with-temp-buffer--session-id session-id
-                tuiw-send-with-temp-buffer--input-start (point))
+                tuiw-send-with-temp-buffer--input-start (point-marker))
           (add-text-properties (point-min) (point)
                                '(read-only t front-sticky (read-only)
                                  rear-nonsticky (read-only)))
           (setq buffer-undo-list nil)
           (set-buffer-modified-p nil))))
-    (pop-to-buffer buf)))
+    (pop-to-buffer buffer)))
 
 
 ;;; List Session Mode
@@ -320,6 +496,7 @@ Resume an existing draft for the same session."
     (define-key map (kbd "d") #'tuiw-list-close)
     (define-key map (kbd "g") #'tuiw-list-refresh)
     (define-key map (kbd "a") #'tuiw-list-attach)
+    (define-key map (kbd "w") #'tuiw-list-copy-session-id)
     map))
 
 (define-derived-mode tuiw-list-mode tabulated-list-mode "Tuiw-List"
@@ -330,21 +507,30 @@ Resume an existing draft for the same session."
   (setq tabulated-list-padding 2)
   (tabulated-list-init-header))
 
-(defun tuiw-list-refresh ()
-  "Refresh tuiw session list."
-  (interactive)
+(defun tuiw-list--set-entries (entries)
+  "Display session ENTRIES, preserving the selected session if possible."
   (setq tabulated-list-entries
         (mapcar (lambda (entry)
                   (list (car entry)
                         (vector (nth 0 entry)
                                 (or (nth 1 entry) "")
                                 (or (nth 2 entry) ""))))
-                (tuiw--list)))
+                entries))
   (tabulated-list-print t))
+
+(defun tuiw-list-refresh ()
+  "Refresh the tuiw session list."
+  (interactive)
+  (tuiw-list--set-entries (tuiw--list)))
 
 (defun tuiw-list--get-id ()
   "Get session ID at point."
   (tabulated-list-get-id))
+
+(defun tuiw-list-copy-session-id ()
+  "Copy the ID of the session at point to the kill ring."
+  (interactive)
+  (tuiw--copy-session-id (tuiw-list--get-id)))
 
 (defun tuiw-list-show ()
   "Show output of session at point."
@@ -382,11 +568,13 @@ Resume an existing draft for the same session."
 (defun tuiw-list ()
   "Display tuiw sessions in a tabulated list."
   (interactive)
-  (let ((buf (get-buffer-create "*tuiw-sessions*")))
-    (with-current-buffer buf
-      (tuiw-list-mode)
-      (tuiw-list-refresh))
-    (pop-to-buffer buf)))
+  (let* ((entries (tuiw--list))
+         (existing (tuiw--find-buffer 'tuiw-list-mode))
+         (buffer (or existing (generate-new-buffer "*tuiw-sessions*"))))
+    (with-current-buffer buffer
+      (unless existing (tuiw-list-mode))
+      (tuiw-list--set-entries entries))
+    (pop-to-buffer buffer)))
 
 
 

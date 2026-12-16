@@ -29,26 +29,36 @@
 (require 'cort)
 (require 'tuiw)
 
-(defun tuiw-tests--run (output status fn)
-  "Call FN with a fake tuiw that prints OUTPUT and exits with STATUS.
-Return (RESULT . ARGS) where ARGS are the arguments tuiw received."
-  (let* ((log (make-temp-file "tuiw-tests-args"))
-         (out (make-temp-file "tuiw-tests-output" nil nil output))
-         (script (make-temp-file "tuiw-tests-bin" nil nil
-                                 (format "#!/bin/sh\nprintf '%%s\\n' \"$@\" > %s\ncat %s\nexit %d\n"
-                                         log out status))))
+(defun tuiw-tests--run (output status fn &optional diagnostic)
+  "Call FN with a fake tuiw that writes OUTPUT and exits with STATUS.
+If supplied, write DIAGNOSTIC to stderr.  Return (RESULT . ARGS)."
+  (let* ((directory (make-temp-file "tuiw-tests-" t))
+         (log (expand-file-name "args" directory))
+         (out (expand-file-name "stdout" directory))
+         (err (expand-file-name "stderr" directory))
+         (script (expand-file-name "fake-tuiw" directory))
+         (coding-system-for-read 'utf-8-unix)
+         (coding-system-for-write 'utf-8-unix))
     (unwind-protect
         (progn
+          (write-region output nil out nil 'silent)
+          (write-region (or diagnostic "") nil err nil 'silent)
+          (write-region
+           (format "#!/bin/sh\nprintf '%%s\\0' \"$@\" > %s\ncat %s\ncat %s >&2\nexit %d\n"
+                   (shell-quote-argument log)
+                   (shell-quote-argument out)
+                   (shell-quote-argument err)
+                   status)
+           nil script nil 'silent)
           (set-file-modes script #o700)
           (let* ((tuiw-executable script)
-                 (result (condition-case err (funcall fn) (error (list :error (cadr err))))))
+                 (result (condition-case failure (funcall fn)
+                           (error (list :error (cadr failure))))))
             (cons result
                   (with-temp-buffer
                     (insert-file-contents log)
-                    (split-string (buffer-string) "\n" t)))))
-      (delete-file log)
-      (delete-file out)
-      (delete-file script))))
+                    (butlast (split-string (buffer-string) "\0"))))))
+      (delete-directory directory t))))
 
 (cort-deftest tuiw/create
   '((:equal
@@ -76,31 +86,84 @@ Return (RESULT . ARGS) where ARGS are the arguments tuiw received."
      (cdr (tuiw-tests--run "" 0 (lambda () (tuiw--send-text "2a638ef5" "Down"))))
      '("session" "send-keys" "--session-id" "2a638ef5" "--text" "Down"))))
 
-(defun tuiw-tests--send-text-fallback (status)
-  "Return calls made when attempting literal send with error STATUS."
+(defun tuiw-tests--send-text-fallback (response &optional text tmux-status)
+  "Return calls made when sending TEXT after legacy CLI RESPONSE.
+Mock tmux and optionally return TMUX-STATUS from its first call."
   (let ((tuiw-executable "fake-tuiw")
         calls)
     (cl-letf (((symbol-function 'tuiw--call-process)
                (lambda (program &rest args)
                  (push (cons program args) calls)
-                 (if (equal program tuiw-executable)
-                     (cons status "[debug] argv: [...]\nerror: unexpected argument '--text' found\n")
-                   (cons 0 "")))))
+                 (if (equal program tuiw-executable) response
+                   (list (or tmux-status 0) "" "tmux diagnostic")))))
       (condition-case err
-          (tuiw--send-text "2a638ef5" "--日本語;")
+          (tuiw--send-text "2a638ef5" (or text "--日本語;"))
         (error (push (car err) calls))))
     (nreverse calls)))
 
 (cort-deftest tuiw/send-text-fallback
   '((:equal
-     (tuiw-tests--send-text-fallback 252)
-     '(("fake-tuiw" "session" "send-keys" "--session-id" "2a638ef5" "--text" "--日本語;")
+     (tuiw-tests--send-text-fallback
+      '(252 "" "[debug] argv: [...]\nerror: unexpected argument '--text=--日本語;' found\r\n"))
+     '(("fake-tuiw" "session" "send-keys" "--session-id" "2a638ef5" "--text=--日本語;")
        ("tmux" "send-keys" "-t" "=tuiw-2a638ef5:" "-l" "--" "--日本語\\;")
        ("tmux" "send-keys" "-t" "=tuiw-2a638ef5:" "Enter")))
     (:equal
-     (tuiw-tests--send-text-fallback 254)
-     '(("fake-tuiw" "session" "send-keys" "--session-id" "2a638ef5" "--text" "--日本語;")
-       error))))
+     (tuiw-tests--send-text-fallback
+      '(252 "error: unexpected argument '--text' found\n" "") "")
+     '(("fake-tuiw" "session" "send-keys" "--session-id" "2a638ef5" "--text" "")
+       ("tmux" "send-keys" "-t" "=tuiw-2a638ef5:" "Enter")))
+    (:equal
+     (tuiw-tests--send-text-fallback
+      '(254 "" "error: unexpected argument '--text' found\n"))
+     '(("fake-tuiw" "session" "send-keys" "--session-id" "2a638ef5" "--text=--日本語;")
+       tuiw-error))
+    (:equal
+     (tuiw-tests--send-text-fallback
+      '(252 "error: unexpected argument '--text' found\n" "Unrelated stderr"))
+     '(("fake-tuiw" "session" "send-keys" "--session-id" "2a638ef5" "--text=--日本語;")
+       tuiw-error))
+    (:equal
+     (tuiw-tests--send-text-fallback
+      '(252 "" "error: unexpected argument '--text' found\n") "draft" 1)
+     '(("fake-tuiw" "session" "send-keys" "--session-id" "2a638ef5" "--text" "draft")
+       ("tmux" "send-keys" "-t" "=tuiw-2a638ef5:" "-l" "--" "draft")
+       tuiw-error))))
+
+(cort-deftest tuiw/forward-arguments
+  '((:equal
+     (cdr (tuiw-tests--run "" 0
+                            (lambda () (tuiw--send-text "test" "--日本語\n a \";\""))))
+     '("session" "send-keys" "--session-id" "test" "--text=--日本語\n a \";\""))
+    (:equal
+     (cdr (tuiw-tests--run "{\"SessionId\":\"test\"}" 0
+                           (lambda () (tuiw-create "-leading" "/tmp/a path"))))
+     '("session" "create-session" "--command=-leading" "--cwd" "/tmp/a path"))
+    (:equal
+     (car (tuiw-tests--run "" 1 (lambda () (tuiw--send-text "test" "private input"))
+                           "write failed\n"))
+     '(:error "Tuiw session send-keys failed (1): write failed"))))
+
+(cort-deftest tuiw/json-decoding
+  '((:equal
+     (car (tuiw-tests--run "{\"Screen\":\"日本語\\n\"}\r\n" 0
+                           (lambda () (tuiw--view "test")) "debug info\n"))
+     "日本語\n")
+    (:equal
+     (mapcar (lambda (response)
+               (car (tuiw-tests--run response 0 (lambda () (tuiw--view "test")))))
+             '("" "null" "[]" "{\"Screen\":" "{\"Screen\":\"\"} trailing"))
+     (make-list 5 '(:error "Tuiw session get-screen did not return a single JSON object")))
+    (:equal
+     (car (tuiw-tests--run "{\"Screen\":null}" 0 (lambda () (tuiw--view "test"))))
+     '(:error "Invalid or missing Screen field"))
+    (:equal
+     (car (tuiw-tests--run "{\"Sessions\":{}}" 0 #'tuiw--list))
+     '(:error "Invalid or missing Sessions field"))
+    (:equal
+     (car (tuiw-tests--run "{\"Sessions\":[{\"SessionId\":\"demo\",\"Cwd\":null}]}" 0
+                           #'tuiw--list))
+     '(("demo" nil nil)))))
 
 (cort-deftest tuiw/view
   '((:equal
@@ -112,7 +175,7 @@ Return (RESULT . ARGS) where ARGS are the arguments tuiw received."
   '((:equal
      (tuiw-tests--run "session not found: 2a638ef5\n" 254
                       (lambda () (tuiw--close "2a638ef5")))
-     '((:error "Tuiw session delete-session --session-id 2a638ef5 failed (254): session not found: 2a638ef5")
+     '((:error "Tuiw session delete-session failed (254): session not found: 2a638ef5")
       "session" "delete-session" "--session-id" "2a638ef5"))))
 
 (defun tuiw-tests--refresh-screen ()
@@ -185,6 +248,119 @@ Return (RESULT . ARGS) where ARGS are the arguments tuiw received."
   '((:equal
      (tuiw-tests--compose)
      '(t t 1 ("compose-test" "日本語\n----\nnext line") nil))))
+
+
+(defun tuiw-tests--interactive-view ()
+  "Check the list and screen commands against the fake tuiw executable."
+  (let ((kill-ring nil)
+        (kill-ring-yank-pointer nil)
+        (interprogram-cut-function nil)
+        list-buffer view-buffer)
+    (save-window-excursion
+      (unwind-protect
+          (list
+           (car (tuiw-tests--run
+                 "{\"Sessions\":[{\"SessionId\":\"cli-test\",\"Command\":\"watch\"}]}" 0
+                 (lambda ()
+                   (setq list-buffer (tuiw-list))
+                   (goto-char (point-min))
+                   (call-interactively (key-binding (kbd "w")))
+                   (car kill-ring))))
+           (car (tuiw-tests--run
+                 "{\"Screen\":\"frame one\\nframe two\"}" 0
+                 (lambda ()
+                   (call-interactively (key-binding (kbd "RET")))
+                   (setq view-buffer (tuiw--find-buffer 'tuiw-view-mode
+                                                       'tuiw-view--session-id "cli-test"))
+                   (with-current-buffer view-buffer
+                     (call-interactively (key-binding (kbd "w")))
+                     (list (car kill-ring) (buffer-string)))))))
+        (when (buffer-live-p list-buffer)
+          (kill-buffer list-buffer))
+        (when (buffer-live-p view-buffer)
+          (kill-buffer view-buffer))))))
+
+(cort-deftest tuiw/interactive-view
+  '((:equal (tuiw-tests--interactive-view)
+            '("cli-test" ("cli-test" "frame one\nframe two")))))
+
+(defun tuiw-tests--auto-refresh ()
+  "Check automatic refresh scheduling, errors, and cleanup without a live timer."
+  (let ((tuiw-view-auto-refresh-interval 3)
+        (screen "first")
+        (visible t)
+        (expected-buffer (generate-new-buffer "*tuiw:auto-test*"))
+        (toggled 0)
+        (canceled 0)
+        callback callback-buffer view)
+    (unwind-protect
+        (cl-letf (((symbol-function 'tuiw--screen)
+                   (lambda (_id)
+                     (or screen (error "Synthetic refresh failure"))))
+                  ((symbol-function 'run-with-timer)
+                   (lambda (delay interval fn buffer)
+                     (setq toggled (+ toggled delay interval)
+                           callback fn
+                           callback-buffer buffer)
+                     'fake-timer))
+                  ((symbol-function 'cancel-timer)
+                   (lambda (_timer) (cl-incf canceled)))
+                  ((symbol-function 'get-buffer-window)
+                   (lambda (_buffer &optional _all-frames) visible))
+                  ((symbol-function 'display-buffer) #'identity)
+                  ((symbol-function 'tuiw--call)
+                   (lambda (&rest _args) "")))
+          (setq view (tuiw-view "auto-test"))
+          (with-current-buffer view
+            (let ((different (not (eq (current-buffer) expected-buffer))))
+              (call-interactively (key-binding (kbd "a")))
+              (setq screen "second" visible nil)
+              (funcall callback callback-buffer)
+              (let ((hidden (buffer-string)))
+                (setq visible t)
+                (funcall callback callback-buffer)
+                (setq screen nil)
+                (funcall callback callback-buffer)
+                (let ((on-error (list (buffer-string) tuiw-view--refresh-timer canceled)))
+                  (tuiw-view-toggle-auto-refresh)
+                  (tuiw--close "auto-test")
+                  (let ((on-close (list tuiw-view--refresh-timer canceled)))
+                    (tuiw-view-toggle-auto-refresh)
+                    (fundamental-mode)
+                    (list different hidden on-error on-close toggled canceled)))))))
+      (when (buffer-live-p view) (kill-buffer view))
+      (kill-buffer expected-buffer))))
+
+(cort-deftest tuiw/auto-refresh
+  '((:equal (tuiw-tests--auto-refresh)
+            '(t "first" ("second" nil 1) (nil 2) 18 3))))
+
+(defun tuiw-tests--failed-draft ()
+  "Check that draft identity survives renaming and a failed send."
+  (let ((collision (generate-new-buffer "*tuiw--send:failed-test*"))
+        draft)
+    (save-window-excursion
+      (unwind-protect
+          (cl-letf (((symbol-function 'tuiw--screen) (lambda (_id) "screen"))
+                    ((symbol-function 'tuiw--send-text)
+                     (lambda (_id _text) (error "Synthetic send failure"))))
+            (setq draft (tuiw-send-with-temp-buffer "failed-test"))
+            (with-current-buffer draft
+              (rename-buffer "*tuiw-renamed draft*" t)
+              (insert "keep me")
+              (condition-case nil (tuiw-send-with-temp-buffer-commit)
+                (error nil))
+              (let ((same-draft (eq draft (tuiw-send-with-temp-buffer "failed-test")))
+                    (content (buffer-substring-no-properties
+                              tuiw-send-with-temp-buffer--input-start (point-max))))
+                (call-interactively (key-binding (kbd "C-c C-k")))
+                (list same-draft content (buffer-live-p draft)
+                      (buffer-live-p collision)))))
+        (when (buffer-live-p draft) (kill-buffer draft))
+        (kill-buffer collision)))))
+
+(cort-deftest tuiw/failed-draft
+  '((:equal (tuiw-tests--failed-draft) '(t "keep me" nil t))))
 
 ;; (provide 'tuiw-tests)
 

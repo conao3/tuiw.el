@@ -39,16 +39,26 @@ tuiw.el calls the [[https://github.com/conao3/rust-tuiw][tuiw]] CLI that takes t
 - =M-x tuiw-list= :: List sessions. =RET= shows the screen, =s= sends keys, =i= composes text in a buffer, =d= closes, =g= refreshes, =a= attaches with vterm.
 - =M-x tuiw-view=, =M-x tuiw-send=, =M-x tuiw-send-with-temp-buffer=, =M-x tuiw-close=, =M-x tuiw-attach= :: Operate on a session chosen with completion.
 
-In a screen buffer, press =g= to fetch the current screen. Long lines stay on one row. Use =C-x >= and =C-x <= to scroll horizontally.
+In a screen buffer, press =g= to fetch the current screen without moving
+point to the beginning. Press =a= to toggle automatic polling for that
+buffer. Polling only fetches while the buffer is visible and stops after
+a refresh error; the last screen remains available. In the session list
+or a screen buffer, press =w= to copy the session ID to the kill ring.
+Long screen lines stay on one row. Use =C-x >= and =C-x <= to scroll horizontally.
+
 In a draft buffer, press =C-c C-c= to send the text below the separator
 literally, followed by Enter, or =C-c C-k= to discard it. For key names
 such as =Down=, use =s= from the session list. Opening the draft again
-resumes your text.
+resumes your text. If sending fails, the draft remains open.
 Install vterm to use =tuiw-attach=.
 
-A failing tuiw call (non-zero exit, e.g. 254 for a missing session) signals an error with the tuiw message.
+A nonzero CLI exit reports the operation, status, and diagnostic from
+stderr (or stdout if stderr has no message). Successful JSON commands
+ignore stderr and reject malformed output or missing required fields.
 
 * Customize
+- =tuiw-view-auto-refresh-interval= :: Seconds between automatic screen
+  updates (default 2). Automatic refresh is off until enabled with =a=.
 
 * Information
 ** Community
