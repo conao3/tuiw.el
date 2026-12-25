@@ -25,7 +25,7 @@ jobs:
           version: ${{ matrix.emacs_version }}
       - name: Install Keg
         run: |
-          git clone --depth 1 https://github.com/conao3/keg.el.git "$HOME/.keg"
+          git clone --depth 1 --branch overhaul/wave4 https://github.com/conao3/keg.el.git "$HOME/.keg" && test "$(git -C "$HOME/.keg" rev-parse HEAD)" = "361ef1a182aaeb4bc92307870e31de0fa15ec9a0"
           echo "$HOME/.keg/bin" >> "$GITHUB_PATH"
 
       - name: Run tests
