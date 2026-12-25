@@ -35,7 +35,7 @@ Sample install code using [[https://github.com/conao3/leaf.el][leaf.el]].
 * Usage
 tuiw.el calls the [[https://github.com/conao3/rust-tuiw][tuiw]] CLI that takes the AWS CLI style grammar and prints JSON (=tuiw session create-session --command ...=, =session list-sessions=, =session send-keys --session-id ... --keys ...=, =session get-screen --session-id ...=, =session delete-session --session-id ...=).
 
-- =M-x tuiw-create= :: Run a command in a new session (=C-u= to choose the working directory).
+- =M-x tuiw-create= :: Run a command in a new session (=C-u= to choose the working directory, which must be local).
 - =M-x tuiw-list= :: List sessions. =RET= shows the screen, =s= sends keys, =i= composes text in a buffer, =d= closes, =g= refreshes, =a= attaches with vterm.
 - =M-x tuiw-view=, =M-x tuiw-send=, =M-x tuiw-send-with-temp-buffer=, =M-x tuiw-close=, =M-x tuiw-attach= :: Operate on a session chosen with completion.
 
@@ -74,7 +74,7 @@ We welcome PR!
 - keg
   #+begin_src shell
     cd ~/
-    hub clone conao3/keg .keg
+    git clone https://github.com/conao3/keg.el.git .keg
     export PATH="$HOME/.keg/bin:$PATH"
   #+end_src
 
@@ -88,7 +88,7 @@ Below operation flow is recommended.
   emacs tuiw.el             # Edit something you want
 
   make test                         # Test tuiw
-  git commit -am "brabra"           # Commit (auto-run test before commit)
+  git commit -am "brabra"           # Commit
   # </edit loop>
 
   hub fork                          # Create fork at GitHub

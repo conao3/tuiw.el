@@ -362,6 +362,146 @@ Mock tmux and optionally return TMUX-STATUS from its first call."
 (cort-deftest tuiw/failed-draft
   '((:equal (tuiw-tests--failed-draft) '(t "keep me" nil t))))
 
+;; Buffer ownership
+
+(defun tuiw-tests--foreign-buffer (command)
+  "Return the error and contents left after COMMAND runs in an unrelated buffer."
+  (let ((buffer (generate-new-buffer "tuiw-foreign"))
+        (calls 0))
+    (unwind-protect
+        (cl-letf (((symbol-function 'tuiw--list)
+                   (lambda () (cl-incf calls) nil)))
+          (let ((result (with-current-buffer buffer
+                          (insert "unrelated text")
+                          (condition-case err (progn (funcall command) nil)
+                            (user-error (error-message-string err))))))
+            (list result calls
+                  (and (buffer-live-p buffer)
+                       (with-current-buffer buffer (buffer-string))))))
+      (when (buffer-live-p buffer) (kill-buffer buffer)))))
+
+(cort-deftest tuiw/foreign-buffer
+  '((:equal (tuiw-tests--foreign-buffer #'tuiw-list-refresh)
+            '("Not in a tuiw session list" 0 "unrelated text"))
+    (:equal (tuiw-tests--foreign-buffer #'tuiw-send-with-temp-buffer-cancel)
+            '("No tuiw draft to cancel" 0 "unrelated text"))))
+
+(defun tuiw-tests--list-revert ()
+  "Return the session IDs listed before and after `revert-buffer'."
+  (let ((sessions '(("one" "" "")))
+        buffer)
+    (save-window-excursion
+      (unwind-protect
+          (cl-letf (((symbol-function 'tuiw--list) (lambda () sessions)))
+            (tuiw-list)
+            (setq buffer (tuiw--find-buffer 'tuiw-list-mode))
+            (with-current-buffer buffer
+              (let ((before (mapcar #'car tabulated-list-entries)))
+                (setq sessions '(("two" "" "")))
+                (revert-buffer)
+                (goto-char (point-min))
+                (list before (tabulated-list-get-id)))))
+        (when (buffer-live-p buffer) (kill-buffer buffer))))))
+
+(cort-deftest tuiw/list-revert
+  '((:equal (tuiw-tests--list-revert) '(("one") "two"))))
+
+(cort-deftest tuiw/list-without-session
+  '((:equal
+     (with-temp-buffer
+       (tuiw-list-mode)
+       (mapcar (lambda (command)
+                 (condition-case err (progn (funcall command) nil)
+                   (user-error (error-message-string err))))
+               (list #'tuiw-list-show
+                     (lambda () (tuiw-list-send "keys"))
+                     #'tuiw-list-send-with-temp-buffer
+                     #'tuiw-list-close
+                     #'tuiw-list-attach
+                     #'tuiw-list-copy-session-id)))
+     (make-list 6 "No tuiw session here"))))
+
+;; Working directories
+
+(cort-deftest tuiw/create-directory
+  '((:equal
+     (last (tuiw-tests--run "{\"SessionId\":\"test\"}" 0
+                            (lambda () (tuiw--create "vim" "~/"))))
+     (list (expand-file-name "~/")))
+    (:equal
+     (last (tuiw-tests--run "{\"SessionId\":\"test\"}" 0
+                            (lambda ()
+                              (let ((default-directory "/usr/"))
+                                (tuiw--create "vim" "lib")))))
+     '("/usr/lib"))
+    (:equal
+     (condition-case err (tuiw--create "vim" "/ssh:host.invalid:~/")
+       (user-error (error-message-string err)))
+     "Tuiw sessions require a local directory: /ssh:host.invalid:~/")))
+
+(defun tuiw-tests--deleted-directory (fn)
+  "Call FN with a deleted `default-directory'."
+  (let ((default-directory
+          (file-name-as-directory (make-temp-file "tuiw-deleted-" t))))
+    (delete-directory default-directory)
+    (funcall fn)))
+
+(cort-deftest tuiw/deleted-directory
+  '((:equal
+     (car (tuiw-tests--run "{\"Screen\":\"text\"}" 0
+                           (lambda ()
+                             (tuiw-tests--deleted-directory
+                              (lambda () (tuiw--view "test"))))))
+     "text")
+    (:equal
+     (condition-case err
+         (tuiw-tests--deleted-directory (lambda () (tuiw--create "vim")))
+       (user-error (car (split-string (error-message-string err) ":"))))
+     "Directory is not accessible")))
+
+(defun tuiw-tests--attach-directory (directory)
+  "Return the directory where vterm starts when attaching from DIRECTORY."
+  (let ((default-directory directory)
+        started)
+    (cl-letf (((symbol-value 'features) (cons 'vterm features))
+              ((symbol-function 'vterm)
+               (lambda (_name) (setq started default-directory)))
+              ((symbol-function 'vterm-send-string) #'ignore)
+              ((symbol-function 'vterm-send-return) #'ignore))
+      (tuiw-attach "test"))
+    started))
+
+(cort-deftest tuiw/attach-directory
+  '((:equal (tuiw-tests--attach-directory "/usr/") "/usr/")
+    (:equal (tuiw-tests--attach-directory "/ssh:host.invalid:/tmp/")
+            (expand-file-name "~/"))))
+
+;; Window positions
+
+(defun tuiw-tests--refresh-window ()
+  "Return the start and point of an unselected window after a refresh."
+  (let ((screen "a0\nb0\nc0\nd0\ne0\n")
+        buffer)
+    (save-window-excursion
+      (unwind-protect
+          (cl-letf (((symbol-function 'tuiw--view) (lambda (&rest _args) screen)))
+            (let ((window (tuiw-view "window-test")))
+              (setq buffer (window-buffer window))
+              (set-window-start window 4)
+              (set-window-point window 11)
+              (setq screen "A00\nB00\nC00\nD00\nE00\n")
+              (with-current-buffer buffer
+                (revert-buffer)
+                (list (eq window (selected-window))
+                      (window-start window)
+                      (line-number-at-pos (window-point window))
+                      (save-excursion (goto-char (window-point window))
+                                      (current-column))))))
+        (when (buffer-live-p buffer) (kill-buffer buffer))))))
+
+(cort-deftest tuiw/refresh-window
+  '((:equal (tuiw-tests--refresh-window) '(nil 5 4 1))))
+
 ;; (provide 'tuiw-tests)
 
 ;;; tuiw-tests.el ends here

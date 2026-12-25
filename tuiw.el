@@ -75,9 +75,18 @@ Only text below this line will be sent to the session."
 (define-error 'tuiw-error "Tuiw error")
 (define-error 'tuiw-json-error "Invalid tuiw JSON response" 'tuiw-error)
 
+(defun tuiw--local-directory ()
+  "Return `default-directory' if local and accessible, or the home directory.
+Remote directories are recognized without connecting to their host."
+  (if (and (not (file-remote-p default-directory))
+           (file-accessible-directory-p default-directory))
+      default-directory
+    (expand-file-name "~/")))
+
 (defun tuiw--call-process (program &rest args)
   "Call PROGRAM with ARGS and return (STATUS STDOUT STDERR)."
-  (let ((stderr-file (make-temp-file "tuiw-stderr-"))
+  (let ((default-directory (tuiw--local-directory))
+        (stderr-file (make-temp-file "tuiw-stderr-"))
         (coding-system-for-read 'utf-8-unix)
         (coding-system-for-write 'utf-8-unix))
     (unwind-protect
@@ -158,12 +167,18 @@ If NULLABLE, return nil for an absent or null value."
 
 (defun tuiw--create (command &optional cwd)
   "Create a new tuiw session running COMMAND.
-Optional CWD specifies the working directory.
+Optional CWD specifies the working directory, which must be local.
 Return the session ID."
+  (if cwd
+      (when (file-remote-p (if (file-name-absolute-p cwd) cwd default-directory))
+        (user-error "Tuiw sessions require a local directory: %s" cwd))
+    (unless (or (file-remote-p default-directory)
+                (file-accessible-directory-p default-directory))
+      (user-error "Directory is not accessible: %s" default-directory)))
   (tuiw--json-field
    (apply #'tuiw--call-json "session" "create-session"
           (append (tuiw--value-args "--command" command)
-                  (when cwd (tuiw--value-args "--cwd" cwd))))
+                  (when cwd (tuiw--value-args "--cwd" (expand-file-name cwd)))))
    "SessionId" #'tuiw--nonempty-string-p))
 
 (defun tuiw--value-args (option value)
@@ -335,19 +350,38 @@ Use \\[revert-buffer] to fetch the current screen."
   (add-hook 'kill-buffer-hook #'tuiw-view--stop-auto-refresh nil t)
   (add-hook 'change-major-mode-hook #'tuiw-view--stop-auto-refresh nil t))
 
+(defun tuiw-view--position (position)
+  "Return POSITION in the current buffer as (LINE . COLUMN)."
+  (save-excursion
+    (goto-char position)
+    (cons (line-number-at-pos) (current-column))))
+
+(defun tuiw-view--goto-position (position)
+  "Move point to POSITION, a (LINE . COLUMN) pair, and return point."
+  (goto-char (point-min))
+  (forward-line (1- (car position)))
+  (move-to-column (cdr position))
+  (point))
+
 (defun tuiw-view--replace-screen (screen)
-  "Replace the current buffer's contents with SCREEN, preserving point."
+  "Replace the current buffer's contents with SCREEN.
+Preserve point, and the start and point of every window showing the buffer."
   (save-restriction
     (widen)
     (unless (equal-including-properties (buffer-string) screen)
       (let ((inhibit-read-only t)
-            (line (line-number-at-pos))
-            (column (current-column)))
+            (position (tuiw-view--position (point)))
+            (windows (mapcar (lambda (window)
+                               (list window
+                                     (tuiw-view--position (window-start window))
+                                     (tuiw-view--position (window-point window))))
+                             (get-buffer-window-list nil 'no-minibuffer t))))
         (erase-buffer)
         (insert screen)
-        (goto-char (point-min))
-        (forward-line (1- line))
-        (move-to-column column)
+        (pcase-dolist (`(,window ,start ,window-point) windows)
+          (set-window-start window (tuiw-view--goto-position start) t)
+          (set-window-point window (tuiw-view--goto-position window-point)))
+        (tuiw-view--goto-position position)
         (set-buffer-modified-p nil)))))
 
 (defun tuiw-view--revert (_ignore-auto _noconfirm)
@@ -459,6 +493,8 @@ Use \\[revert-buffer] to fetch the current screen."
 (defun tuiw-send-with-temp-buffer-cancel ()
   "Cancel sending and close the draft."
   (interactive)
+  (unless (derived-mode-p 'tuiw-send-with-temp-buffer-mode)
+    (user-error "No tuiw draft to cancel"))
   (tuiw-send-with-temp-buffer--finish))
 
 ;;;###autoload
@@ -505,6 +541,7 @@ Resume an existing draft for the same session."
                                ("Command" 40 t)
                                ("Directory" 40 t)])
   (setq tabulated-list-padding 2)
+  (setq-local revert-buffer-function #'tuiw-list--revert)
   (tabulated-list-init-header))
 
 (defun tuiw-list--set-entries (entries)
@@ -521,11 +558,18 @@ Resume an existing draft for the same session."
 (defun tuiw-list-refresh ()
   "Refresh the tuiw session list."
   (interactive)
+  (unless (derived-mode-p 'tuiw-list-mode)
+    (user-error "Not in a tuiw session list"))
   (tuiw-list--set-entries (tuiw--list)))
 
+(defun tuiw-list--revert (_ignore-auto _noconfirm)
+  "Fetch the sessions shown in the current list buffer."
+  (tuiw-list-refresh))
+
 (defun tuiw-list--get-id ()
-  "Get session ID at point."
-  (tabulated-list-get-id))
+  "Return the session ID at point, or signal a `user-error' if there is none."
+  (or (tabulated-list-get-id)
+      (user-error "No tuiw session here")))
 
 (defun tuiw-list-copy-session-id ()
   "Copy the ID of the session at point to the kill ring."
@@ -535,34 +579,33 @@ Resume an existing draft for the same session."
 (defun tuiw-list-show ()
   "Show output of session at point."
   (interactive)
-  (when-let* ((id (tuiw-list--get-id)))
-    (tuiw-view id)))
+  (tuiw-view (tuiw-list--get-id)))
 
 (defun tuiw-list-send (keys)
   "Send KEYS to session at point."
-  (interactive "sKeys: ")
-  (when-let* ((id (tuiw-list--get-id)))
+  (interactive
+   (progn
+     (tuiw-list--get-id)
+     (list (read-string "Keys: "))))
+  (let ((id (tuiw-list--get-id)))
     (tuiw--send id keys)
     (message "Sent keys to %s" id)))
 
 (defun tuiw-list-send-with-temp-buffer ()
   "Open a buffer to compose text to send to session at point."
   (interactive)
-  (when-let* ((id (tuiw-list--get-id)))
-    (tuiw-send-with-temp-buffer id)))
+  (tuiw-send-with-temp-buffer (tuiw-list--get-id)))
 
 (defun tuiw-list-close ()
   "Close session at point."
   (interactive)
-  (when-let* ((id (tuiw-list--get-id)))
-    (tuiw--close id)
-    (tuiw-list-refresh)))
+  (tuiw--close (tuiw-list--get-id))
+  (tuiw-list-refresh))
 
 (defun tuiw-list-attach ()
   "Attach to session at point using vterm."
   (interactive)
-  (when-let* ((id (tuiw-list--get-id)))
-    (tuiw-attach id)))
+  (tuiw-attach (tuiw-list--get-id)))
 
 ;;;###autoload
 (defun tuiw-list ()
@@ -588,7 +631,8 @@ Resume an existing draft for the same session."
   "Attach to tuiw SESSION-ID using vterm."
   (unless (require 'vterm nil t)
     (user-error "Install vterm to attach to tuiw sessions"))
-  (vterm (format "*tuiw-vterm:%s*" session-id))
+  (let ((default-directory (tuiw--local-directory)))
+    (vterm (format "*tuiw-vterm:%s*" session-id)))
   (vterm-send-string
    (format "exec tmux attach -t %s"
            (shell-quote-argument (concat "=tuiw-" session-id))))
