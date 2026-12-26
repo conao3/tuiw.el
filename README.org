@@ -26,10 +26,17 @@
 tuiw integration.
 
 * Install
-Sample install code using [[https://github.com/conao3/leaf.el][leaf.el]].
+Clone the repository in a shell.
+
+#+begin_src sh
+  git clone https://github.com/conao3/tuiw.el.git ~/.emacs.d/tuiw.el
+#+end_src
+
+Add the following to your Emacs init file.
 
 #+begin_src emacs-lisp
-  (leaf tuiw :ensure t)
+  (add-to-list 'load-path (expand-file-name "~/.emacs.d/tuiw.el"))
+  (require 'tuiw)
 #+end_src
 
 * Usage
