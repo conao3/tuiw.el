@@ -335,6 +335,29 @@ Mock tmux and optionally return TMUX-STATUS from its first call."
   '((:equal (tuiw-tests--auto-refresh)
             '(t "first" ("second" nil 1) (nil 2) 18 3))))
 
+(defun tuiw-tests--auto-refresh-quit ()
+  "Return the state left after quitting an automatic refresh."
+  (let (inhibited buffer)
+    (save-window-excursion
+      (unwind-protect
+          (cl-letf (((symbol-function 'tuiw--screen) (lambda (_id) "screen")))
+            (setq buffer (window-buffer (tuiw-view "quit-test")))
+            (with-current-buffer buffer
+              (tuiw-view-toggle-auto-refresh)
+              (cl-letf (((symbol-function 'tuiw--screen)
+                         (lambda (_id)
+                           (setq inhibited inhibit-quit)
+                           (signal 'quit nil))))
+                ;; Timers run with quitting inhibited.
+                (let ((inhibit-quit t))
+                  (tuiw-view--auto-refresh buffer)
+                  (setq quit-flag nil)))
+              (list inhibited tuiw-view--refresh-timer (buffer-string))))
+        (when (buffer-live-p buffer) (kill-buffer buffer))))))
+
+(cort-deftest tuiw/auto-refresh-quit
+  '((:equal (tuiw-tests--auto-refresh-quit) '(nil nil "screen"))))
+
 (defun tuiw-tests--failed-draft ()
   "Check that draft identity survives renaming and a failed send."
   (let ((collision (generate-new-buffer "*tuiw--send:failed-test*"))
@@ -405,6 +428,62 @@ Mock tmux and optionally return TMUX-STATUS from its first call."
 
 (cort-deftest tuiw/list-revert
   '((:equal (tuiw-tests--list-revert) '(("one") "two"))))
+
+(defun tuiw-tests--list-window (refresh)
+  "Return positions and the session closed by d after REFRESH.
+Call REFRESH while another window than the list is selected."
+  (let ((sessions '(("a" "" "") ("b" "" "") ("c" "" "")))
+        (other (generate-new-buffer "tuiw-other"))
+        buffer closed)
+    (save-window-excursion
+      (unwind-protect
+          (cl-letf (((symbol-function 'tuiw--list) (lambda () sessions))
+                    ((symbol-function 'tuiw--close)
+                     (lambda (id) (setq closed id))))
+            (delete-other-windows)
+            (switch-to-buffer other)
+            (tuiw-list)
+            (setq buffer (current-buffer))
+            (goto-char (point-min))
+            (forward-line 2)
+            (move-to-column 1)
+            (let ((window (selected-window)))
+              (select-window (get-buffer-window other))
+              (push '("new" "" "") sessions)
+              (funcall refresh buffer)
+              (select-window window)
+              (let ((position (list (tabulated-list-get-id) (current-column))))
+                (call-interactively (key-binding (kbd "d")))
+                (append position (list closed)))))
+        (when (buffer-live-p buffer) (kill-buffer buffer))
+        (kill-buffer other)))))
+
+(cort-deftest tuiw/list-window
+  '((:equal (tuiw-tests--list-window (lambda (_buffer) (tuiw-list)))
+            '("c" 1 "c"))
+    (:equal (tuiw-tests--list-window
+             (lambda (buffer) (with-current-buffer buffer (revert-buffer))))
+            '("c" 1 "c"))))
+
+(defun tuiw-tests--list-control-characters ()
+  "Return the listed lines and data for a command with control characters."
+  (let (buffer)
+    (save-window-excursion
+      (unwind-protect
+          (car (tuiw-tests--run
+                "{\"Sessions\":[{\"SessionId\":\"a\",\"Command\":\"one\\ntwo\",\"Cwd\":\"/x\\ty\"}]}" 0
+                (lambda ()
+                  (tuiw-list)
+                  (setq buffer (current-buffer))
+                  (list (split-string (buffer-string) "\n" t)
+                        (tuiw--list)))))
+        (when (buffer-live-p buffer) (kill-buffer buffer))))))
+
+(cort-deftest tuiw/list-control-characters
+  '((:equal
+     (let ((result (tuiw-tests--list-control-characters)))
+       (list (mapcar #'split-string (car result)) (cadr result)))
+     '((("a" "one^Jtwo" "/x^Iy")) (("a" "one\ntwo" "/x\ty"))))))
 
 (cort-deftest tuiw/list-without-session
   '((:equal

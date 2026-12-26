@@ -397,12 +397,18 @@ Preserve point, and the start and point of every window showing the buffer."
     (setq tuiw-view--refresh-timer nil)))
 
 (defun tuiw-view--auto-refresh (buffer)
-  "Refresh BUFFER if visible, stopping automatic refresh on error."
+  "Refresh BUFFER if visible, stopping automatic refresh on error or quit.
+Timers inhibit quitting, so allow it while waiting for the tuiw process."
   (when (and (buffer-live-p buffer) (get-buffer-window buffer t))
     (with-current-buffer buffer
       (when tuiw-view--refresh-timer
         (condition-case err
-            (tuiw-view--revert nil t)
+            (let ((screen (with-local-quit
+                            (tuiw--screen tuiw-view--session-id))))
+              (if screen
+                  (tuiw-view--replace-screen screen)
+                (tuiw-view--stop-auto-refresh)
+                (message "Tuiw automatic refresh stopped: quit")))
           (error
            (tuiw-view--stop-auto-refresh)
            (message "Tuiw automatic refresh stopped: %s" (error-message-string err))))))))
@@ -544,16 +550,48 @@ Resume an existing draft for the same session."
   (setq-local revert-buffer-function #'tuiw-list--revert)
   (tabulated-list-init-header))
 
+(defun tuiw-list--cell (value)
+  "Return VALUE as text for one list cell, escaping control characters."
+  (replace-regexp-in-string
+   "[\0-\37\177]"
+   (lambda (char) (text-char-description (aref char 0)))
+   (or value "") t t))
+
+(defun tuiw-list--position (position)
+  "Return POSITION in the current list as (SESSION-ID . COLUMN)."
+  (save-excursion
+    (goto-char position)
+    (cons (tabulated-list-get-id) (current-column))))
+
+(defun tuiw-list--find-position (position)
+  "Return the buffer position for POSITION, a (SESSION-ID . COLUMN) pair.
+Return the beginning of the buffer if the session is no longer listed."
+  (save-excursion
+    (goto-char (point-min))
+    (while (not (or (eobp) (equal (tabulated-list-get-id) (car position))))
+      (forward-line 1))
+    (if (eobp)
+        (point-min)
+      (move-to-column (cdr position))
+      (point))))
+
 (defun tuiw-list--set-entries (entries)
-  "Display session ENTRIES, preserving the selected session if possible."
-  (setq tabulated-list-entries
-        (mapcar (lambda (entry)
-                  (list (car entry)
-                        (vector (nth 0 entry)
-                                (or (nth 1 entry) "")
-                                (or (nth 2 entry) ""))))
-                entries))
-  (tabulated-list-print t))
+  "Display session ENTRIES, preserving the selected session if possible.
+Preserve it at point and in every window showing the buffer."
+  (let ((windows (mapcar (lambda (window)
+                           (cons window
+                                 (tuiw-list--position (window-point window))))
+                         (get-buffer-window-list nil 'no-minibuffer t))))
+    (setq tabulated-list-entries
+          (mapcar (lambda (entry)
+                    (list (car entry)
+                          (vector (nth 0 entry)
+                                  (tuiw-list--cell (nth 1 entry))
+                                  (tuiw-list--cell (nth 2 entry)))))
+                  entries))
+    (tabulated-list-print t)
+    (pcase-dolist (`(,window . ,position) windows)
+      (set-window-point window (tuiw-list--find-position position)))))
 
 (defun tuiw-list-refresh ()
   "Refresh the tuiw session list."

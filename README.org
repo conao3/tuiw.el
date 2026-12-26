@@ -49,8 +49,9 @@ tuiw.el calls the [[https://github.com/conao3/rust-tuiw][tuiw]] CLI that takes t
 In a screen buffer, press =g= to fetch the current screen without moving
 point to the beginning. Press =a= to toggle automatic polling for that
 buffer. Polling only fetches while the buffer is visible and stops after
-a refresh error; the last screen remains available. In the session list
-or a screen buffer, press =w= to copy the session ID to the kill ring.
+a refresh error, or when =C-g= interrupts a fetch; the last screen remains
+available. In the session list or a screen buffer, press =w= to copy the
+session ID to the kill ring.
 Long screen lines stay on one row. Use =C-x >= and =C-x <= to scroll horizontally.
 
 In a draft buffer, press =C-c C-c= to send the text below the separator
