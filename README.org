@@ -1,120 +1,56 @@
 #+author: conao3
-#+date: <2020-03-20 Fri>
-
 #+html: <p align="center"><img src="docs/assets/banner.png" alt="tuiw.el: Run and control tuiw terminal sessions from inside Emacs" width="880"></p>
 #+html: <p align="center"><strong>Run and control tuiw terminal sessions from inside Emacs</strong></p>
 #+html: <p align="center"><a href="https://github.com/conao3/tuiw.el/actions/workflows/test.yml"><img src="https://github.com/conao3/tuiw.el/actions/workflows/test.yml/badge.svg?branch=master" alt="CI"></a> <a href="https://elispore.conao3.com/?q=repo:conao3/tuiw.el"><img src="https://img.shields.io/static/v1?label=elispore&message=tuiw.el&color=c96442" alt="Elispore"></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/conao3/tuiw.el" alt="License"></a> <a href="tuiw.el"><img src="https://img.shields.io/badge/Emacs-26.1%2B-7F5AB6" alt="Emacs 26.1+"></a> <a href="https://github.com/conao3/tuiw.el/stargazers"><img src="https://img.shields.io/github/stars/conao3/tuiw.el?style=flat" alt="GitHub stars"></a></p>
-#+html: <p align="center"><a href="#install">Install</a> | <a href="#usage">Usage</a> | <a href="#information">Information</a> | <a href="#license">License</a></p>
+#+html: <p align="center"><a href="#install">Install</a> | <a href="#usage">Usage</a> | <a href="#customize">Customize</a> | <a href="#license">License</a></p>
 #+html: <h1>tuiw.el</h1>
 
-* Table of Contents
-- [[#description][Description]]
-- [[#install][Install]]
-- [[#usage][Usage]]
-- [[#customize][Customize]]
-- [[#information][Information]]
-  - [[#community][Community]]
-  - [[#contribution][Contribution]]
-  - [[#migration][Migration]]
-  - [[#license][License]]
-  - [[#author][Author]]
-  - [[#contributors][Contributors]]
-
-* Description
-[[https://github.com/conao3/tuiw.el][https://raw.githubusercontent.com/conao3/files/master/blob/tuiw.el/tuiw.gif]]
-
-tuiw integration.
+Controlling persistent terminal sessions outside Emacs forces constant context switches between windows and keybindings. =tuiw.el= wraps the =tuiw= CLI so you can create, list, inspect, send input to, attach to, and close =tuiw= sessions directly from Emacs. It requires Emacs 26.1+ and the external =tuiw= binary (plus optional =vterm= for interactive attachment).
 
 * Install
-Clone the repository in a shell.
 
-#+begin_src sh
-  git clone https://github.com/conao3/tuiw.el.git ~/.emacs.d/tuiw.el
-#+end_src
-
-Add the following to your Emacs init file.
+Install from GitHub using =package-vc-install= (Emacs 29+), =leaf=, or manual =load-path=:
 
 #+begin_src emacs-lisp
-  (add-to-list 'load-path (expand-file-name "~/.emacs.d/tuiw.el"))
-  (require 'tuiw)
+;; Built-in package-vc (Emacs 29+)
+(package-vc-install "https://github.com/conao3/tuiw.el")
+#+end_src
+
+#+begin_src emacs-lisp
+;; With leaf
+(leaf tuiw
+  :vc (:url "https://github.com/conao3/tuiw.el")
+  :commands (tuiw-list tuiw-create tuiw-view tuiw-send tuiw-close tuiw-attach))
 #+end_src
 
 * Usage
-tuiw.el calls the [[https://github.com/conao3/rust-tuiw][tuiw]] CLI that takes the AWS CLI style grammar and prints JSON (=tuiw session create-session --command ...=, =session list-sessions=, =session send-keys --session-id ... --keys ...=, =session get-screen --session-id ...=, =session delete-session --session-id ...=).
 
-- =M-x tuiw-create= :: Run a command in a new session (=C-u= to choose the working directory, which must be local).
-- =M-x tuiw-list= :: List sessions. =RET= shows the screen, =s= sends keys, =i= composes text in a buffer, =d= closes, =g= refreshes, =a= attaches with vterm.
-- =M-x tuiw-view=, =M-x tuiw-send=, =M-x tuiw-send-with-temp-buffer=, =M-x tuiw-close=, =M-x tuiw-attach= :: Operate on a session chosen with completion.
+Start with =M-x tuiw-list= to browse active sessions or =M-x tuiw-create= to launch a new one. Additional commands include =tuiw-view= (ANSI colors and auto-refresh polling), =tuiw-send=, =tuiw-send-with-temp-buffer= (=C-c C-c= to commit, =C-c C-k= to cancel), =tuiw-close=, and =tuiw-attach=.
 
-In a screen buffer, press =g= to fetch the current screen without moving
-point to the beginning. Press =a= to toggle automatic polling for that
-buffer. Polling only fetches while the buffer is visible and stops after
-a refresh error, or when =C-g= interrupts a fetch; the last screen remains
-available. In the session list or a screen buffer, press =w= to copy the
-session ID to the kill ring.
-Long screen lines stay on one row. Use =C-x >= and =C-x <= to scroll horizontally.
+Keybindings in =tuiw-list=:
 
-In a draft buffer, press =C-c C-c= to send the text below the separator
-literally, followed by Enter, or =C-c C-k= to discard it. For key names
-such as =Down=, use =s= from the session list. Opening the draft again
-resumes your text. If sending fails, the draft remains open.
-Install vterm to use =tuiw-attach=.
-
-A nonzero CLI exit reports the operation, status, and diagnostic from
-stderr (or stdout if stderr has no message). Successful JSON commands
-ignore stderr and reject malformed output or missing required fields.
+| Key | Action |
+| --- | --- |
+| =RET= | Open the session screen in =tuiw-view= |
+| =s= | Send keys directly to the session |
+| =i= | Open a draft buffer (=tuiw-send-with-temp-buffer=) |
+| =d= | Close the session |
+| =g= | Refresh the session list |
+| =a= | Attach interactively via =vterm= |
+| =w= | Copy the session ID to the kill ring |
 
 * Customize
-- =tuiw-view-auto-refresh-interval= :: Seconds between automatic screen
-  updates (default 2). Automatic refresh is off until enabled with =a=.
 
-* Information
-** Community
-Any feedback or suggestions are welcome!
+Configure the executable path, terminal backend, and view behavior via =M-x customize-group RET tuiw RET= or Emacs Lisp:
 
-You can use github issues, but you can also use [[https://conao3-support.slack.com/join/shared_invite/enQtNjUzMDMxODcyMjE1LWUwMjhiNTU3Yjk3ODIwNzAxMTgwOTkxNmJiN2M4OTZkMWY0NjI4ZTg4MTVlNzcwNDY2ZjVjYmRiZmJjZDU4MDE][Slack]]
-if you want a more casual conversation.
-
-** Contribution
-We welcome PR!
-
-*** Require tools for testing
-- keg
-  #+begin_src shell
-    cd ~/
-    git clone https://github.com/conao3/keg.el.git .keg
-    export PATH="$HOME/.keg/bin:$PATH"
-  #+end_src
-
-*** Running test
-Below operation flow is recommended.
-#+begin_src shell
-  git branch [feature-branch]       # Create branch named [feature-branch]
-  git checkout [feature-branch]     # Checkout branch named [feature-branch]
-
-  # <edit loop>
-  emacs tuiw.el             # Edit something you want
-
-  make test                         # Test tuiw
-  git commit -am "brabra"           # Commit
-  # </edit loop>
-
-  hub fork                          # Create fork at GitHub
-  git push [user] [feature-branch]  # Push feature-branch to your fork
-  hub pull-request                  # Create pull-request
+#+begin_src emacs-lisp
+(setq tuiw-executable "tuiw"
+      tuiw-terminal-backend 'vterm
+      tuiw-view-ansi-color t
+      tuiw-view-auto-refresh-interval 2
+      tuiw-send-separator "\n")
 #+end_src
 
-** Migration
+* License
 
-** License
-#+begin_example
-  General Public License Version 3 (GPLv3)
-  Copyright (c) Naoya Yamashita - https://conao3.com
-  https://github.com/conao3/tuiw.el/blob/master/LICENSE
-#+end_example
-
-** Author
-- Naoya Yamashita ([[https://github.com/conao3][conao3]])
-- Support on [[https://www.patreon.com/conao3][Patreon]] and follow on [[https://twitter.com/conao_3][Twitter]]
-
-** Contributors
+GPL-3.0. See [[file:LICENSE][LICENSE]] for details.
